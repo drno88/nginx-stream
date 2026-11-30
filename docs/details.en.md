@@ -121,7 +121,12 @@ with them. An interruption during the install (Ctrl+C, a dropped SSH connection)
   `include /etc/nginx/nginx-stream.conf;`, is added after `include /etc/nginx/modules-enabled/*.conf;`
   (or at the end of the file if that line is absent: before `load_module` lines the include would break
   `nginx -t`). A commented-out `#include ...` does not count as the include. If the configuration already has a
-  `stream {` block, the installer stops: nginx does not accept a second `stream` block. If the mode was "own" but
+  `stream {` block (found with `nginx -T`, across all included files), nginx would not accept a second one, so the
+  relay goes inside it: a marker comment and the same include are added right after the `stream {` line in the file
+  holding that block, nothing is added to `nginx.conf`, and `/etc/nginx/nginx-stream.conf` is written without the
+  `stream { }` wrapper. `access_log off` sits in each of our `server` blocks so as not to switch off the existing
+  ones' log; `map_hash_bucket_size` is not written if that file already has it. If `stream {` shares its line with
+  other directives or `nginx -t` fails before the install, the installer stops. If the mode was "own" but
   `nginx.conf` was changed after the install, reconfiguring picks "shared". Worker limits are not changed in this
   mode; if there are many connections, raise `worker_rlimit_nofile` and `worker_connections` yourself.
 
@@ -134,7 +139,7 @@ with them. An interruption during the install (Ctrl+C, a dropped SSH connection)
 - removes the sysctl and modules-load files; **kernel values stay until reboot**;
 - removes the `nr_cpus` file from `/etc/default/grub.d` and runs `update-grub`; the CPU limit is lifted after a reboot;
 - removes the systemd override and `/etc/nginx/nginx-stream.conf`;
-- in own mode restores the previous `nginx.conf` and the `default` site; in shared mode removes the include line;
+- in own mode restores the previous `nginx.conf` and the `default` site; in shared mode removes the include line (also from the file holding the existing `stream` block);
 - removes the ufw, iptables and nftables rules the installer added (rules that existed before are left alone); the
   ufw rules are removed if ufw is installed, even while it is off;
 - in "own" mode asks whether to remove the nginx package (no by default); in "shared" mode does not ask and

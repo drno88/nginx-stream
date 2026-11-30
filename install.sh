@@ -42,11 +42,11 @@ readonly NFT_TABLE="inet nginx_stream"
 # Questions: saved to settings.env, reused as defaults on reconfigure.
 SETTING_KEYS=(UI_LANG TARGET PORTS
 	LISTEN PROXY_PROTOCOL LOGS TCP_TIMEOUT UDP_TIMEOUT TUNE SSH_PROTECT SCAN_PROTECT AUTO_UPDATES
-	NGINX_MODE NGINX_FRESH DEFAULT_SITE_REMOVED UFW_RULES INSTALLER_VERSION)
+	NGINX_MODE NGINX_FRESH STREAM_HOST DEFAULT_SITE_REMOVED UFW_RULES INSTALLER_VERSION)
 
 UI_LANG="" TARGET="" PORTS=""
 LISTEN="" PROXY_PROTOCOL="" LOGS="" TCP_TIMEOUT="" UDP_TIMEOUT="" TUNE="" SSH_PROTECT="" SCAN_PROTECT=""
-AUTO_UPDATES="" NGINX_MODE="" NGINX_FRESH="" DEFAULT_SITE_REMOVED="" UFW_RULES="" INSTALLER_VERSION=""
+AUTO_UPDATES="" NGINX_MODE="" NGINX_FRESH="" STREAM_HOST="" DEFAULT_SITE_REMOVED="" UFW_RULES="" INSTALLER_VERSION=""
 
 ACTION="" YES=0 DRY_RUN=0 OUT_DIR="./out" RAM_MB=""
 declare -A D=()
@@ -1002,9 +1002,27 @@ render_nginx_conf() {
 	emit "$NGX_INCLUDE_LINE"
 }
 
+# stdin -> stdout without our include lines (and its mark)
+strip_ours() {
+	grep -vE "^[[:space:]]*${INCLUDE_MARK}[[:space:]]*$|^[[:space:]]*include[[:space:]]+/etc/nginx/nginx-stream\.conf;[[:space:]]*\$" || true
+}
+
+# stdin -> stdout: our include right after the first "stream {" line, once
+render_embed() {
+	strip_ours | awk -v inc="$NGX_INCLUDE_LINE" -v mark="$INCLUDE_MARK" -v t="$T" '
+		{ print }
+		!done && $0 ~ /^[ \t]*stream[ \t]*\{[ \t]*(#.*)?$/ { print t mark; print t inc; done = 1 }
+	'
+}
+
 # Shared mode: stdin nginx.conf -> stdout with our include added once.
 render_shared_main() {
 	local conf
+	if [[ -n $STREAM_HOST ]]; then
+		# the include lives inside the existing stream block
+		if [[ $STREAM_HOST == "$NGX_MAIN" ]]; then render_embed; else strip_ours; fi
+		return 0
+	fi
 	conf=$(cat)
 	if grep -qE '^[[:space:]]*include[[:space:]]+/etc/nginx/nginx-stream\.conf;' <<<"$conf"; then
 		printf '%s\n' "$conf"
@@ -1065,6 +1083,7 @@ emit_listens() {
 }
 
 emit_proxy_opts() {
+	emit "${T}${T}access_log off;"
 	if [[ $1 == tcp ]]; then
 		emit "${T}${T}proxy_connect_timeout 5s;"
 		emit "${T}${T}proxy_timeout $TCP_TIMEOUT;${T}# closes idle connections"
@@ -1168,8 +1187,7 @@ render_stream_conf() {
 		listens[$key]+="${listens[$key]:+ }$lip@$lp"
 	done
 	emit "# nginx-stream: target=${TARGET:-none}"
-	emit "stream {"
-	emit "${T}access_log off;"
+	if [[ -z $STREAM_HOST ]]; then emit "stream {"; fi
 	if ((${#GNAMED[@]})); then
 		# a hash element is a pointer plus the name aligned to 8; 128 fits names up to ~110 characters
 		local maxn=0 bucket=128
@@ -1178,8 +1196,11 @@ render_stream_conf() {
 			if [[ $sni != "-" ]] && ((${#sni} > maxn)); then maxn=${#sni}; fi
 		done
 		if ((maxn > 110)); then bucket=512; fi
-		emit ""
-		emit "${T}map_hash_bucket_size $bucket;${T}# room for long host names in the maps"
+		# a second map_hash_bucket_size in the host's stream block makes nginx -t fail
+		if [[ -z $STREAM_HOST ]] || ! grep -qE '^[[:space:]]*map_hash_bucket_size' "$STREAM_HOST" 2>/dev/null; then
+			emit ""
+			emit "${T}map_hash_bucket_size $bucket;${T}# room for long host names in the maps"
+		fi
 	fi
 	emit ""
 	emit "${T}# max_fails=0: a short failure must not take one address of a dual-stack domain out"
@@ -1204,7 +1225,7 @@ render_stream_conf() {
 		emit_proxy_opts "$proto"
 		emit "${T}}"
 	done
-	emit "}"
+	if [[ -z $STREAM_HOST ]]; then emit "}"; fi
 }
 
 render_override() {
@@ -1557,6 +1578,13 @@ render_all() {
 		render_nginx_conf >"$d/nginx.conf"
 	fi
 	render_stream_conf >"$d/nginx-stream.conf"
+	if [[ $NGINX_MODE == shared && -n $STREAM_HOST && $STREAM_HOST != "$NGX_MAIN" ]]; then
+		render_embed <"$STREAM_HOST" >"$d/stream-host.conf"
+	fi
+	# the previous host of our include, if it moved
+	if [[ -n ${D[STREAM_HOST]:-} && ${D[STREAM_HOST]} != "$STREAM_HOST" && ${D[STREAM_HOST]} != "$NGX_MAIN" && -f ${D[STREAM_HOST]} ]]; then
+		strip_ours <"${D[STREAM_HOST]}" >"$d/stream-host-old.conf"
+	fi
 	render_override >"$d/nginx-service-override.conf"
 	if [[ $TUNE == y ]]; then
 		render_sysctl "$RAM_MB" "$BBR" >"$d/90-nginx-stream.conf"
@@ -1596,6 +1624,9 @@ show_choices() {
 	row "Сервер назначения      " "Destination            " "${TARGET:--}"
 	row "Слушать                " "Listen on              " "$(msg "$listen_ru" "$listen_en")"
 	row "Режим nginx            " "nginx mode             " "$(msg "$mode_ru - $why_ru" "$mode_en - $why_en")"
+	if [[ -n $STREAM_HOST ]]; then
+		row "Блок stream            " "stream block           " "$(msg "внутри $STREAM_HOST (чужой блок)" "inside $STREAM_HOST (existing block)")"
+	fi
 	row "PROXY protocol         " "PROXY protocol         " "$(yn_word "$PROXY_PROTOCOL")"
 	row "Журнал nginx           " "nginx log              " "$(msg "$logs_ru" "$logs_en")"
 	row "Параметры ядра         " "Kernel tuning          " "$(yn_word "$TUNE")"
@@ -1781,6 +1812,8 @@ preflight_system() {
 	if [[ -z $SERVER_IP4 ]]; then
 		warn "IPv4 сервера не определён (ip route get 1.1.1.1)." "Server IPv4 not detected (ip route get 1.1.1.1)."
 	fi
+	# before the questions: a config nginx rejects stops the run here
+	detect_stream_host
 }
 
 # own: nginx is ours alone; shared: it already serves sites
@@ -1846,13 +1879,37 @@ detect_mode() {
 	fi
 }
 
-check_no_foreign_stream() {
-	local found
-	found=$(grep -rEl '^[[:space:]]*stream[[:space:]]*\{' "$NGX_MAIN" "$NGX_DIR/conf.d" "$NGX_DIR/sites-enabled" 2>/dev/null || true)
-	if [[ -n $found ]]; then
-		die "В конфигурации nginx уже есть блок stream (${found//$'\n'/ }): nginx не принимает второй. Перенесите правила туда вручную или уберите блок." \
-			"nginx already has a stream block (${found//$'\n'/ }): nginx does not accept a second one. Move the rules there manually or remove the block."
+# STREAM_HOST: the file with an existing top-level stream block (our include goes inside it), "" = our own block
+detect_stream_host() {
+	local out="" hits="" n
+	STREAM_HOST=""
+	if [[ $NGINX_MODE != shared ]]; then return 0; fi
+	if command -v nginx >/dev/null 2>&1; then
+		out=$(nginx -T 2>/dev/null) || die "Конфигурация nginx уже не проходит проверку (nginx -t), исправьте её до установки." \
+			"The nginx configuration already fails the check (nginx -t), fix it before the install."
+		hits=$(awk -v ours="$NGX_STREAM_CONF" '
+			/^# configuration file .*:$/ { f = substr($0, 22, length($0) - 22); next }
+			/^[ \t]*stream[ \t]*\{/ && f != ours { print f }
+		' <<<"$out")
+	else
+		hits=$(grep -rEl '^[[:space:]]*stream[[:space:]]*\{' "$NGX_MAIN" "$NGX_DIR/conf.d" "$NGX_DIR/sites-enabled" 2>/dev/null || true)
+		if [[ -n $hits ]]; then
+			die "В конфигурации nginx уже есть блок stream (${hits//$'\n'/ }): nginx не принимает второй. Перенесите правила туда вручную или уберите блок." \
+				"nginx already has a stream block (${hits//$'\n'/ }): nginx does not accept a second one. Move the rules there manually or remove the block."
+		fi
+		return 0
 	fi
+	if [[ -z $hits ]]; then return 0; fi
+	n=$(wc -l <<<"$hits")
+	if ((n > 1)); then
+		die "В конфигурации nginx уже есть блок stream (${hits//$'\n'/ }): nginx не принимает второй. Перенесите правила туда вручную или уберите блок." \
+			"nginx already has a stream block (${hits//$'\n'/ }): nginx does not accept a second one. Move the rules there manually or remove the block."
+	fi
+	if ! grep -qE '^[[:space:]]*stream[[:space:]]*\{[[:space:]]*(#.*)?$' "$hits" 2>/dev/null; then
+		die "Блок stream в $hits записан в одну строку с другими директивами: добавьте в него строку include вручную ($NGX_INCLUDE_LINE) или разнесите на строки." \
+			"The stream block in $hits shares a line with other directives: add the include line ($NGX_INCLUDE_LINE) there by hand or split the lines."
+	fi
+	STREAM_HOST=$hits
 }
 
 preflight_rules() {
@@ -1903,7 +1960,6 @@ preflight_rules() {
 		warn "У сервера нет глобального IPv6: слушаю только IPv4." "The server has no global IPv6: listening on IPv4 only."
 		LISTEN=v4
 	fi
-	if [[ $NGINX_MODE == shared ]]; then check_no_foreign_stream; fi
 }
 
 apt_busy() {
@@ -2073,7 +2129,7 @@ put_file() {
 	else
 		NEWS+=("$dst")
 	fi
-	if [[ $dst == "$NGX_MAIN" ]]; then
+	if in_place_file "$dst"; then
 		put_in_place "$src" "$dst"
 	else
 		install -m "$mode" "$src" "$dst"
@@ -2083,11 +2139,14 @@ put_file() {
 # in place: a symlink, owner and mode stay as they were
 put_in_place() { cat "$1" >"$2"; }
 
+# 0 for the files that are not ours: nginx.conf and the file with the existing stream block
+in_place_file() { [[ $1 == "$NGX_MAIN" || (-n $STREAM_HOST && $1 == "$STREAM_HOST") || (-n ${D[STREAM_HOST]:-} && $1 == "${D[STREAM_HOST]}") ]]; }
+
 rollback_files() {
 	local f
 	for f in "${BAKS[@]}"; do
 		if [[ ! -e $f.nginx-stream-bak ]]; then continue; fi
-		if [[ $f == "$NGX_MAIN" ]]; then
+		if in_place_file "$f"; then
 			put_in_place "$f.nginx-stream-bak" "$f" && rm -f "$f.nginx-stream-bak"
 		else
 			mv -f "$f.nginx-stream-bak" "$f"
@@ -2145,6 +2204,8 @@ deploy_files() {
 	fi
 	put_file "$s/nginx.conf" "$NGX_MAIN" 644
 	put_file "$s/nginx-stream.conf" "$NGX_STREAM_CONF" 644
+	if [[ -f $s/stream-host.conf ]]; then put_file "$s/stream-host.conf" "$STREAM_HOST" 644; fi
+	if [[ -f $s/stream-host-old.conf ]]; then put_file "$s/stream-host-old.conf" "${D[STREAM_HOST]}" 644; fi
 	put_file "$s/nginx-service-override.conf" "$NGX_OVERRIDE" 644
 	if [[ $TUNE == y ]]; then
 		put_file "$s/90-nginx-stream.conf" "$SYSCTL_FILE" 644
@@ -2587,8 +2648,14 @@ uninstall() {
 	if [[ $NGINX_MODE == shared ]]; then
 		if [[ -f $NGX_MAIN ]]; then
 			tmp=$(mktemp)
-			sed -e "\|^$INCLUDE_MARK\$|d" -e "\|^$NGX_INCLUDE_LINE\$|d" "$NGX_MAIN" >"$tmp"
+			strip_ours <"$NGX_MAIN" >"$tmp"
 			put_in_place "$tmp" "$NGX_MAIN"
+			rm -f "$tmp"
+		fi
+		if [[ -n $STREAM_HOST && $STREAM_HOST != "$NGX_MAIN" && -f $STREAM_HOST ]]; then
+			tmp=$(mktemp)
+			strip_ours <"$STREAM_HOST" >"$tmp"
+			put_in_place "$tmp" "$STREAM_HOST"
 			rm -f "$tmp"
 		fi
 		# left from an own-mode install that was switched to shared

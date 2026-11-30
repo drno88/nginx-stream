@@ -307,7 +307,9 @@ the ports will be opened in ufw too.
 yourself.
 
 **The server already has sites on nginx.** Nothing will break: the installer adds the relay to them with one line
-and does not rewrite their settings. A port taken by a site cannot be given to the relay — pick another.
+and does not rewrite their settings. If nginx already has its own `stream` block (an SNI router on 443, say),
+the relay goes inside it with that same line. A port taken by a site or by that block cannot be given to the
+relay — pick another.
 
 ## Details
 
